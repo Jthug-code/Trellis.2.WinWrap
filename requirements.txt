@@ -1,0 +1,33 @@
+# TRELLIS.2 Core Dependencies
+# Install with: pip install -r requirements.txt
+
+# Core ML/DL
+torch==2.6.0
+torchvision==0.21.0
+
+# Image/Video processing
+imageio
+imageio-ffmpeg
+opencv-python-headless
+pillow-simd
+lpips
+
+# 3D processing
+trimesh
+kornia
+timm
+
+# Utilities
+tqdm
+easydict
+ninja
+transformers
+tensorboard
+pandas
+zstandard
+
+# Web demo
+gradio==6.0.1
+
+# utils3d (from git)
+git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
