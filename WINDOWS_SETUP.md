@@ -4,15 +4,15 @@ TRELLIS.2 is officially designed for Linux, but this guide provides a complete W
 
 ## Prerequisites
 
-### 1. Install CUDA Toolkit 12.4+
+### 1. Install CUDA Toolkit 12.4
 TRELLIS.2 requires CUDA for GPU acceleration.
 
-✅ **CUDA 13.2 detected** - You already have this installed!
+Use CUDA Toolkit **12.4** for this Windows setup. The installer uses PyTorch `2.6.0+cu124`, and native packages such as CuMesh, FlexGEMM, and o-voxel must compile against the same CUDA toolkit version. CUDA 13.x causes extension build failures.
 
-If you need to install or verify:
+Install or verify:
 ```powershell
 # Verify CUDA installation
-"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2\bin\nvcc.exe" --version
+"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin\nvcc.exe" --version
 ```
 
 ### 2. Install Python 3.10-3.12 (REQUIRED)
@@ -42,13 +42,20 @@ Required for compiling CUDA/C++ packages:
    - MSVC v143 - VS 2022 C++ x64/x86 build tools
    - Windows 11 SDK
    - C++ CMake tools for Windows
+   - MSVC 14.39 toolset if available
+
+The CUDA extension builds were verified with MSVC `14.39`. Newer MSVC `14.51` can crash `nvcc` while compiling CUDA sources. If multiple MSVC toolsets are installed, build extensions from a Developer Command Prompt initialized with:
+
+```cmd
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.39
+```
 
 ## Quick Start
 
 ### Option A: Automated Setup (Recommended)
 ```powershell
 cd TRELLIS.2
-.\setup.bat
+python setup_tool.py
 ```
 
 ### Option B: Manual Setup
@@ -63,14 +70,14 @@ python -m venv trellis2_env
 pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cu124
 
 # 3. Install core dependencies
-pip install imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh transformers gradio==6.0.1 tensorboard pandas lpips zstandard kornia timm pillow-simd
+pip install imageio imageio-ffmpeg tqdm easydict opencv-python-headless ninja trimesh transformers gradio==6.0.1 tensorboard pandas lpips zstandard kornia timm pillow
 
 # 4. Install utils3d
 pip install git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8
 
 # 5. Install CUDA-accelerated packages (requires CUDA Toolkit + Build Tools)
-# flash-attn
-pip install flash-attn==2.7.3
+# flash-attn: use the matching prebuilt Windows wheel instead of compiling from source
+pip install "https://github.com/kingbri1/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1%2Bcu124torch2.6.0cxx11abiFALSE-cp312-cp312-win_amd64.whl"
 
 # CuMesh
 git clone --recursive https://github.com/JeffreyXiang/CuMesh.git tmp\CuMesh
@@ -89,6 +96,7 @@ git clone -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git tmp\nvdif
 pip install tmp\nvdiffrec --no-build-isolation
 
 # o-voxel
+git submodule update --init --recursive o-voxel/third_party/eigen
 pip install o-voxel --no-build-isolation
 ```
 
@@ -122,6 +130,8 @@ python example.py
 ### CUDA Compilation Errors
 - Ensure Visual Studio Build Tools with C++ workload is installed
 - Set `CUDA_HOME` environment variable to your CUDA installation path
+- Use CUDA Toolkit 12.4 with PyTorch `2.6.0+cu124`; mismatched CUDA versions will fail extension builds
+- Prefer MSVC 14.39 for CUDA extension builds. MSVC 14.51 caused `cudafe++` crashes during testing
 - Try compiling packages one at a time to identify the failing package
 
 ### "Module not found" Errors
@@ -137,11 +147,9 @@ python example.py
 ```powershell
 # Check if flash-attn is available
 python -c "import flash_attn; print('Flash attention available!')"
-
-# If not, try installing xformers as fallback
-pip install xformers
-# Then set: set ATTN_BACKEND=xformers
 ```
+
+Do not rely on the default source build of `flash-attn` on Windows. Use the prebuilt wheel URL from the manual setup section. The tested PyPI `xformers` wheel was built for a different Python/PyTorch/CUDA combination and did not work with this environment.
 
 ### o-voxel Compilation Fails
 - Ensure Eigen is present: `o-voxel\third_party\eigen` should exist

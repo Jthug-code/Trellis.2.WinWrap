@@ -8,6 +8,7 @@ import os
 import sys
 import subprocess
 import platform
+import re
 import shutil
 import json
 import urllib.request
@@ -16,18 +17,25 @@ from pathlib import Path
 
 # ─── Constants ───────────────────────────────────────────────────────────────
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    SCRIPT_DIR = Path.cwd()
+else:
+    SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR
 ENV_DIR = SCRIPT_DIR / "trellis2_env"
 PYTHON_MIN_VERSION = (3, 10)
 PYTHON_MAX_VERSION = (3, 12)
 CUDA_REQUIRED = True
 CUDA_PATHS = [
-    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2",
-    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6",
     r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4",
+    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6",
+    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.2",
     r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.3",
 ]
+FLASH_ATTN_WIN_WHEEL = (
+    "https://github.com/kingbri1/flash-attention/releases/download/v2.7.4.post1/"
+    "flash_attn-2.7.4.post1%2Bcu124torch2.6.0cxx11abiFALSE-cp312-cp312-win_amd64.whl"
+)
 BUILD_TOOLS_CHECK = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 
 
@@ -70,7 +78,66 @@ def run_cmd(cmd, capture=False, env=None):
         env=full_env,
         cwd=str(SCRIPT_DIR),
     )
-    return result.returncode, result.stdout, result.stderr
+    return result.returncode, result.stdout or "", result.stderr or ""
+
+
+def replace_text(path, replacements):
+    """Apply idempotent text replacements to local third-party build files."""
+    path = Path(path)
+    if not path.exists():
+        print_warn(f"Patch target not found: {path}")
+        return
+
+    text = path.read_text()
+    original = text
+    for old, new in replacements:
+        text = text.replace(old, new)
+    if text != original:
+        path.write_text(text)
+
+
+def patch_windows_extension_sources(pkg_name, pkg_dir):
+    """Patch cloned CUDA extensions for Windows/MSVC CUDA 12.4 builds."""
+    if platform.system() != "Windows":
+        return
+
+    if pkg_name == "CuMesh":
+        replace_text(
+            pkg_dir / "setup.py",
+            [
+                (
+                    '"/Zc:__cplusplus"\n    ]',
+                    '"/Zc:__cplusplus",\n        "/Zc:preprocessor",\n        "/DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING",\n    ]',
+                ),
+                (
+                    '"-Xcompiler=/Zc:__cplusplus"\n    ]',
+                    '"-Xcompiler=/Zc:__cplusplus",\n        "-Xcompiler=/Zc:preprocessor",\n        "-DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING",\n    ]',
+                ),
+            ],
+        )
+    elif pkg_name == "FlexGEMM":
+        replace_text(
+            pkg_dir / "setup.py",
+            [
+                (
+                    '"cxx": ["/O2", "/std:c++17", "/EHsc", "/openmp", "/permissive-", "/Zc:__cplusplus"],',
+                    '"cxx": ["/O2", "/std:c++17", "/EHsc", "/openmp", "/permissive-", "/Zc:__cplusplus", "/Zc:preprocessor", "/DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING"],',
+                ),
+                (
+                    '"nvcc": ["-O3", "-std=c++17", "-Xcompiler=/std:c++17", "-Xcompiler=/EHsc", "-Xcompiler=/permissive-", "-Xcompiler=/Zc:__cplusplus"] + cc_flag,',
+                    '"nvcc": ["-O3", "-std=c++17", "-Xcompiler=/std:c++17", "-Xcompiler=/EHsc", "-Xcompiler=/permissive-", "-Xcompiler=/Zc:__cplusplus", "-Xcompiler=/Zc:preprocessor", "-DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING"] + cc_flag,',
+                ),
+            ],
+        )
+        replace_text(
+            pkg_dir / "flex_gemm" / "kernels" / "cuda" / "spconv" / "sparse_neighbor_map.cu",
+            [
+                ("hashmap_keys.data_ptr<T>()", "hashmap_keys.template data_ptr<T>()"),
+                ("valid_key.data_ptr<T>()", "valid_key.template data_ptr<T>()"),
+                ("expanded_keys.data_ptr<T>()", "expanded_keys.template data_ptr<T>()"),
+                ("valid_keys.data_ptr<T>()", "valid_keys.template data_ptr<T>()"),
+            ],
+        )
 
 
 def check_python_version():
@@ -145,7 +212,10 @@ def check_build_tools():
 def check_gpu():
     """Check GPU availability."""
     try:
-        rc, out, err = run_cmd("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader")
+        rc, out, err = run_cmd(
+            "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader",
+            capture=True,
+        )
         if rc == 0 and out.strip():
             return True, out.strip().split("\n")[0]
     except Exception:
@@ -251,7 +321,7 @@ def step_install_core(python_exe):
         "opencv-python-headless", "ninja", "trimesh",
         "transformers", "gradio==6.0.1", "tensorboard",
         "pandas", "lpips", "zstandard", "kornia", "timm",
-        "pillow-simd",
+        "pillow",
     ]
 
     rc, out, err = run_cmd(f'"{pip}" install {" ".join(packages)}')
@@ -286,11 +356,55 @@ def step_install_cuda_packages(python_exe, cuda_path):
         return False
 
     pip = str(ENV_DIR / "Scripts" / "pip.exe")
+    venv_python = str(ENV_DIR / "Scripts" / "python.exe")
+
+    rc, torch_cuda, err = run_cmd(
+        f'"{venv_python}" -c "import torch; print(torch.version.cuda or \'\')"',
+        capture=True,
+    )
+    rc_nvcc, nvcc_out, nvcc_err = run_cmd(
+        f'"{Path(cuda_path) / "bin" / "nvcc.exe"}" --version',
+        capture=True,
+    )
+    nvcc_version = ""
+    match = re.search(r"release\s+(\d+\.\d+)", nvcc_out + nvcc_err)
+    if match:
+        nvcc_version = match.group(1)
+
+    torch_cuda = torch_cuda.strip()
+    if torch_cuda and nvcc_version and not torch_cuda.startswith(nvcc_version):
+        print_warn(
+            f"CUDA Toolkit {nvcc_version} does not match PyTorch CUDA {torch_cuda}."
+        )
+        print_warn("Install the matching CUDA Toolkit before building CUDA extensions.")
+        return False
+
     tmp_dir = SCRIPT_DIR / "tmp_extensions"
     tmp_dir.mkdir(exist_ok=True)
+    cuda_env = {
+        "CUDA_HOME": cuda_path,
+        "CUDA_PATH": cuda_path,
+        "TORCH_CUDA_ARCH_LIST": "8.6",
+        "CL": (
+            os.environ.get("CL", "")
+            + " /Zc:preprocessor /DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING"
+        ).strip(),
+    }
+
+    print("  Installing CUDA build/runtime helpers...")
+    rc, out, err = run_cmd(f'"{pip}" install wheel einops "triton-windows>=3.2.0"')
+    if rc != 0:
+        print_warn(f"  Build helper install failed: {err[:200]}")
+
+    print("  Installing flash-attn prebuilt Windows wheel...")
+    flash_cmd = f'"{pip}" install "{FLASH_ATTN_WIN_WHEEL}"'
+    rc, out, err = run_cmd(flash_cmd)
+    if rc != 0:
+        print_warn(f"  flash-attn wheel install failed: {err[:200]}")
+    else:
+        print_ok("  flash-attn installed.")
 
     packages = [
-        ("flash-attn==2.7.3", None),
         ("CuMesh", "https://github.com/JeffreyXiang/CuMesh.git", "--recursive"),
         ("FlexGEMM", "https://github.com/JeffreyXiang/FlexGEMM.git", "--recursive"),
         ("nvdiffrast", "https://github.com/NVlabs/nvdiffrast.git", "-b v0.4.0"),
@@ -306,15 +420,22 @@ def step_install_cuda_packages(python_exe, cuda_path):
                 if rc != 0:
                     print_warn(f"  Failed to clone {pkg_name}: {err}")
                     continue
+            patch_windows_extension_sources(pkg_name, pkg_dir)
             print(f"  Installing {pkg_name}...")
-            rc, out, err = run_cmd(f'"{pip}" install "{pkg_dir}" --no-build-isolation')
+            rc, out, err = run_cmd(
+                f'"{pip}" install "{pkg_dir}" --no-build-isolation --no-deps',
+                env=cuda_env,
+            )
             if rc != 0:
                 print_warn(f"  {pkg_name} install failed: {err[:200]}")
             else:
                 print_ok(f"  {pkg_name} installed.")
         else:
             print(f"  Installing {pkg_name}...")
-            rc, out, err = run_cmd(f'"{pip}" install {pkg_name}')
+            rc, out, err = run_cmd(
+                f'"{pip}" install {pkg_name} --no-build-isolation --no-deps',
+                env=cuda_env,
+            )
             if rc != 0:
                 print_warn(f"  {pkg_name} install failed: {err[:200]}")
             else:
@@ -324,7 +445,10 @@ def step_install_cuda_packages(python_exe, cuda_path):
     ovoxel_dir = SCRIPT_DIR / "o-voxel"
     if ovoxel_dir.exists():
         print("  Installing o-voxel...")
-        rc, out, err = run_cmd(f'"{pip}" install "{ovoxel_dir}" --no-build-isolation')
+        rc, out, err = run_cmd(
+            f'"{pip}" install "{ovoxel_dir}" --no-build-isolation --no-deps',
+            env=cuda_env,
+        )
         if rc != 0:
             print_warn(f"  o-voxel install failed: {err[:200]}")
         else:
@@ -392,7 +516,7 @@ def step_download_weights(python_exe):
 
     download_script = SCRIPT_DIR / "_download_weights.py"
     download_script.write_text(
-        '''import os
+        f'''import os
 os.environ["HUGGINGFACE_HUB_CACHE"] = r"{SCRIPT_DIR}\\hf_cache"
 from huggingface_hub import snapshot_download
 
@@ -426,7 +550,7 @@ def step_verify(python_exe):
     print_step(8, 8, "Verifying installation")
 
     pip = str(ENV_DIR / "Scripts" / "pip.exe")
-    rc, out, err = run_cmd(f'"{pip}" list')
+    rc, out, err = run_cmd(f'"{pip}" list', capture=True)
     if rc != 0:
         print_err("Verification failed.")
         return False
@@ -447,6 +571,9 @@ def step_verify(python_exe):
 # ─── Main ────────────────────────────────────────────────────────────────────
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
     print_banner()
 
     # Pre-flight checks
@@ -455,7 +582,15 @@ def main():
 
     # Check Python version
     py_ok, py_ver = check_python_version()
-    if not py_ok:
+    if getattr(sys, "frozen", False):
+        python_path = find_python312()
+        if not python_path:
+            print_warn("A compatible system Python is required to create the virtual environment.")
+            python_exe = install_python_if_needed()
+        else:
+            python_exe = str(python_path)
+            print_ok(f"Using compatible Python: {python_exe}")
+    elif not py_ok:
         print_warn(f"Python {py_ver[0]}.{py_ver[1]} detected.")
         print_warn("TRELLIS.2 requires Python 3.10-3.12.")
         python_exe = install_python_if_needed()

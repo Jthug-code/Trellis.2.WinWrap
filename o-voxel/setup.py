@@ -1,6 +1,7 @@
 from setuptools import setup
 from torch.utils.cpp_extension import CUDAExtension, BuildExtension, IS_HIP_EXTENSION
 import os
+import platform
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 BUILD_TARGET = os.environ.get("BUILD_TARGET", "auto")
@@ -17,10 +18,34 @@ else:
         IS_HIP = True
 
 if not IS_HIP:
-    cc_flag = []
+    cc_flag = ["-allow-unsupported-compiler"]
 else:
     archs = os.getenv("GPU_ARCHS", "native").split(";")
     cc_flag = [f"--offload-arch={arch}" for arch in archs]
+
+if platform.system() == "Windows":
+    cxx_flags = [
+        "/O2",
+        "/std:c++17",
+        "/EHsc",
+        "/permissive-",
+        "/Zc:__cplusplus",
+        "/Zc:preprocessor",
+        "/DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING",
+    ]
+    nvcc_flags = [
+        "-O3",
+        "-std=c++17",
+        "-Xcompiler=/std:c++17",
+        "-Xcompiler=/EHsc",
+        "-Xcompiler=/permissive-",
+        "-Xcompiler=/Zc:__cplusplus",
+        "-Xcompiler=/Zc:preprocessor",
+        "-DCCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING",
+    ] + cc_flag
+else:
+    cxx_flags = ["-O3", "-std=c++17"]
+    nvcc_flags = ["-O3", "-std=c++17"] + cc_flag
 
 setup(
     name="o_voxel",
@@ -56,8 +81,8 @@ setup(
                 os.path.join(ROOT, "third_party/eigen"),
             ],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++17"],
-                "nvcc": ["-O3","-std=c++17"] + cc_flag,
+                "cxx": cxx_flags,
+                "nvcc": nvcc_flags,
             }
         )
     ],
